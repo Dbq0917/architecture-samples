@@ -17,10 +17,15 @@
 package com.example.android.architecture.blueprints.todoapp.data
 
 import com.example.android.architecture.blueprints.todoapp.data.source.local.FakeTaskDao
+import com.example.android.architecture.blueprints.todoapp.data.source.local.LocalTask
 import com.example.android.architecture.blueprints.todoapp.data.source.network.FakeNetworkDataSource
+import com.example.android.architecture.blueprints.todoapp.data.source.network.NetworkDataSource
+import com.example.android.architecture.blueprints.todoapp.data.source.network.NetworkTask
 import com.google.common.truth.Truth.assertThat
 import junit.framework.TestCase.assertEquals
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -99,8 +104,10 @@ class DefaultTaskRepositoryTest {
         // When tasks are requested from the tasks repository
         val tasks = taskRepository.getTasks(true)
 
-        // Then tasks are loaded from the remote data source
-        assertThat(tasks).isEqualTo(networkTasks.toExternal())
+        // Then remote tasks are loaded and the local-only task is kept.
+        assertThat(tasks).containsExactlyElementsIn(
+            networkTasks.toExternal() + localTasks.toExternal()
+        )
     }
 
     @Test
@@ -128,8 +135,10 @@ class DefaultTaskRepositoryTest {
         // Now force remote loading
         val refreshedTasks = taskRepository.getTasks(true)
 
-        // Tasks must be the recently updated in REMOTE
-        assertThat(refreshedTasks).isEqualTo(newTasks)
+        // Remote tasks are loaded and the local-only task is kept.
+        assertThat(refreshedTasks).containsExactlyElementsIn(
+            newTasks + localTasks.toExternal()
+        )
     }
 
     @Test(expected = Exception::class)
@@ -166,12 +175,12 @@ class DefaultTaskRepositoryTest {
     @Test
     fun getTasks_refreshesLocalDataSource() = testScope.runTest {
         // Forcing an update will fetch tasks from remote
-        val expectedTasks = networkTasks.toExternal()
+        val expectedTasks = networkTasks.toExternal() + localTasks.toExternal()
 
         val newTasks = taskRepository.getTasks(true)
 
-        assertEquals(expectedTasks, newTasks)
-        assertEquals(expectedTasks, localDataSource.tasks?.toExternal())
+        assertThat(newTasks).containsExactlyElementsIn(expectedTasks)
+        assertThat(localDataSource.tasks?.toExternal()).containsExactlyElementsIn(expectedTasks)
     }
 
     @Test
@@ -235,8 +244,8 @@ class DefaultTaskRepositoryTest {
         val task1SecondTime = taskRepository.getTask(task1.id, true)
         val task2SecondTime = taskRepository.getTask(task2.id, true)
 
-        // Only task2 works because task1 does not exist on the remote
-        assertThat(task1SecondTime).isNull()
+        // task1 is kept because a missing remote record is not a deletion; task2 is added.
+        assertThat(task1SecondTime?.id).isEqualTo(task1.id)
         assertThat(task2SecondTime?.id).isEqualTo(task2.id)
     }
 
@@ -281,5 +290,122 @@ class DefaultTaskRepositoryTest {
         // Verify only one task was deleted
         assertThat(afterDeleteTasks.size).isEqualTo(initialTasksSize - 1)
         assertThat(afterDeleteTasks).doesNotContain(task1)
+    }
+
+    @Test
+    fun refresh_keepsTaskCreatedWhileRemoteLoadIsInFlight() = testScope.runTest {
+        val blockingNetworkDataSource = BlockingNetworkDataSource(
+            mutableListOf(task1.toNetwork())
+        )
+        localDataSource.tasks = emptyList()
+        taskRepository = DefaultTaskRepository(
+            networkDataSource = blockingNetworkDataSource,
+            localDataSource = localDataSource,
+            dispatcher = testDispatcher,
+            scope = testScope,
+        )
+
+        val refreshJob = launch { taskRepository.refresh() }
+        blockingNetworkDataSource.loadStarted.await()
+
+        val newTaskId = taskRepository.createTask(newTask.title, newTask.description)
+        blockingNetworkDataSource.continueLoad.complete(Unit)
+        refreshJob.join()
+
+        assertThat(taskRepository.getTasks().map(Task::id)).contains(newTaskId)
+        assertThat(blockingNetworkDataSource.tasks.map(NetworkTask::id)).contains(newTaskId)
+        assertThat(localDataSource.getById(newTaskId)?.isPendingUpload).isFalse()
+    }
+
+    @Test
+    fun refresh_marksLocalOnlyTaskForUpload() = testScope.runTest {
+        val localTask = task3.toLocal()
+        localDataSource.tasks = listOf(localTask)
+
+        taskRepository.refresh()
+
+        assertThat(localDataSource.getById(localTask.id)?.isPendingUpload).isFalse()
+        assertThat(networkDataSource.tasks?.map(NetworkTask::id)).contains(localTask.id)
+    }
+
+    @Test
+    fun refresh_remoteTombstoneDeletesOlderLocalTask() = testScope.runTest {
+        val localTask = task1.toLocal().copy(updatedAt = 100L)
+        localDataSource.tasks = listOf(localTask)
+        networkDataSource.tasks = mutableListOf(
+            task1.toNetwork().copy(updatedAt = 200L, isDeleted = true)
+        )
+
+        taskRepository.refresh()
+
+        assertThat(localDataSource.getAllIncludingDeleted()).isEmpty()
+    }
+
+    @Test
+    fun refresh_newerLocalTaskWinsAndIsUploaded() = testScope.runTest {
+        val localTask = task1.toLocal().copy(
+            title = "Local title",
+            updatedAt = 200L,
+            isPendingUpload = true,
+        )
+        localDataSource.tasks = listOf(localTask)
+        networkDataSource.tasks = mutableListOf(
+            task1.toNetwork().copy(title = "Remote title", updatedAt = 100L)
+        )
+
+        taskRepository.refresh()
+
+        assertThat(taskRepository.getTask(task1.id)?.title).isEqualTo("Local title")
+        assertThat(networkDataSource.tasks?.first { it.id == task1.id }?.title)
+            .isEqualTo("Local title")
+    }
+
+    @Test
+    fun refresh_newerRemoteTaskWinsAndClearsPendingUpload() = testScope.runTest {
+        val localTask = task1.toLocal().copy(
+            title = "Local title",
+            updatedAt = 100L,
+            isPendingUpload = true,
+        )
+        localDataSource.tasks = listOf(localTask)
+        networkDataSource.tasks = mutableListOf(
+            task1.toNetwork().copy(title = "Remote title", updatedAt = 200L)
+        )
+
+        taskRepository.refresh()
+
+        val refreshedTask = localDataSource.getById(task1.id)
+        assertThat(refreshedTask?.title).isEqualTo("Remote title")
+        assertThat(refreshedTask?.isPendingUpload).isFalse()
+    }
+
+    @Test
+    fun deleteTask_keepsTombstoneUntilItIsUploaded() = testScope.runTest {
+        val task = task1.toLocal().copy(updatedAt = 100L)
+        localDataSource.tasks = listOf(task)
+
+        taskRepository.deleteTask(task.id)
+
+        assertThat(localDataSource.getAll()).isEmpty()
+        assertThat(localDataSource.getByIdIncludingDeleted(task.id)?.isDeleted).isTrue()
+        assertThat(networkDataSource.tasks?.first { it.id == task.id }?.isDeleted).isTrue()
+    }
+}
+
+private class BlockingNetworkDataSource(
+    var tasks: MutableList<NetworkTask>,
+) : NetworkDataSource {
+
+    val loadStarted = CompletableDeferred<Unit>()
+    val continueLoad = CompletableDeferred<Unit>()
+
+    override suspend fun loadTasks(): List<NetworkTask> {
+        loadStarted.complete(Unit)
+        continueLoad.await()
+        return tasks
+    }
+
+    override suspend fun saveTasks(tasks: List<NetworkTask>) {
+        this.tasks = tasks.toMutableList()
     }
 }

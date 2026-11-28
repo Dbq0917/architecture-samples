@@ -64,6 +64,9 @@ fun NetworkTask.toLocal() = LocalTask(
     title = title,
     description = shortDescription,
     isCompleted = (status == TaskStatus.COMPLETE),
+    updatedAt = updatedAt,
+    isDeleted = isDeleted,
+    isPendingUpload = false,
 )
 
 @JvmName("networkToLocal")
@@ -74,7 +77,9 @@ fun LocalTask.toNetwork() = NetworkTask(
     id = id,
     title = title,
     shortDescription = description,
-    status = if (isCompleted) { TaskStatus.COMPLETE } else { TaskStatus.ACTIVE }
+    status = if (isCompleted) { TaskStatus.COMPLETE } else { TaskStatus.ACTIVE },
+    updatedAt = updatedAt,
+    isDeleted = isDeleted,
 )
 
 fun List<LocalTask>.toNetwork() = map(LocalTask::toNetwork)

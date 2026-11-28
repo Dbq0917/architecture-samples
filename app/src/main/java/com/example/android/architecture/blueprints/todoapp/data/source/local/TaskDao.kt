@@ -32,7 +32,7 @@ interface TaskDao {
      *
      * @return all tasks.
      */
-    @Query("SELECT * FROM task")
+    @Query("SELECT * FROM task WHERE isDeleted = 0")
     fun observeAll(): Flow<List<LocalTask>>
 
     /**
@@ -41,7 +41,7 @@ interface TaskDao {
      * @param taskId the task id.
      * @return the task with taskId.
      */
-    @Query("SELECT * FROM task WHERE id = :taskId")
+    @Query("SELECT * FROM task WHERE id = :taskId AND isDeleted = 0")
     fun observeById(taskId: String): Flow<LocalTask>
 
     /**
@@ -49,8 +49,14 @@ interface TaskDao {
      *
      * @return all tasks.
      */
-    @Query("SELECT * FROM task")
+    @Query("SELECT * FROM task WHERE isDeleted = 0")
     suspend fun getAll(): List<LocalTask>
+
+    /**
+     * Select all tasks, including tombstones that still need to be uploaded.
+     */
+    @Query("SELECT * FROM task")
+    suspend fun getAllIncludingDeleted(): List<LocalTask>
 
     /**
      * Select a task by id.
@@ -58,8 +64,14 @@ interface TaskDao {
      * @param taskId the task id.
      * @return the task with taskId.
      */
-    @Query("SELECT * FROM task WHERE id = :taskId")
+    @Query("SELECT * FROM task WHERE id = :taskId AND isDeleted = 0")
     suspend fun getById(taskId: String): LocalTask?
+
+    /**
+     * Select a task by id, including a tombstone that still needs to be uploaded.
+     */
+    @Query("SELECT * FROM task WHERE id = :taskId")
+    suspend fun getByIdIncludingDeleted(taskId: String): LocalTask?
 
     /**
      * Insert or update a task in the database. If a task already exists, replace it.
@@ -83,8 +95,62 @@ interface TaskDao {
      * @param taskId id of the task
      * @param completed status to be updated
      */
-    @Query("UPDATE task SET isCompleted = :completed WHERE id = :taskId")
-    suspend fun updateCompleted(taskId: String, completed: Boolean)
+    @Query(
+        """
+        UPDATE task
+        SET isCompleted = :completed, updatedAt = :updatedAt, isPendingUpload = 1
+        WHERE id = :taskId AND isDeleted = 0
+        """
+    )
+    suspend fun updateCompleted(taskId: String, completed: Boolean, updatedAt: Long): Int
+
+    /**
+     * Keep a tombstone locally until it can be uploaded to the network.
+     */
+    @Query(
+        """
+        UPDATE task
+        SET isDeleted = 1, updatedAt = :updatedAt, isPendingUpload = 1
+        WHERE id = :taskId AND isDeleted = 0
+        """
+    )
+    suspend fun markDeleted(taskId: String, updatedAt: Long): Int
+
+    /**
+     * Mark every visible task as deleted and pending upload.
+     */
+    @Query(
+        """
+        UPDATE task
+        SET isDeleted = 1, updatedAt = :updatedAt, isPendingUpload = 1
+        WHERE isDeleted = 0
+        """
+    )
+    suspend fun markAllDeleted(updatedAt: Long): Int
+
+    /**
+     * Mark all completed tasks as deleted and pending upload.
+     */
+    @Query(
+        """
+        UPDATE task
+        SET isDeleted = 1, updatedAt = :updatedAt, isPendingUpload = 1
+        WHERE isCompleted = 1 AND isDeleted = 0
+        """
+    )
+    suspend fun markCompletedDeleted(updatedAt: Long): Int
+
+    /**
+     * Acknowledge a successful upload only if the record was not modified after the snapshot.
+     */
+    @Query(
+        """
+        UPDATE task
+        SET isPendingUpload = 0
+        WHERE id = :taskId AND updatedAt = :updatedAt
+        """
+    )
+    suspend fun markUploaded(taskId: String, updatedAt: Long)
 
     /**
      * Delete a task by id.

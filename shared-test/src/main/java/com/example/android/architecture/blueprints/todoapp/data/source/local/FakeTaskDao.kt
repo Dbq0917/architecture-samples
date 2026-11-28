@@ -32,9 +32,17 @@ class FakeTaskDao(initialTasks: List<LocalTask>? = emptyList()) : TaskDao {
         tasks = initialTasks
     }
 
-    override suspend fun getAll() = tasks ?: throw Exception("Task list is null")
+    override suspend fun getAll() = tasks?.filter { !it.isDeleted }
+        ?: throw Exception("Task list is null")
 
-    override suspend fun getById(taskId: String): LocalTask? = _tasks?.get(taskId)
+    override suspend fun getAllIncludingDeleted() =
+        tasks ?: throw Exception("Task list is null")
+
+    override suspend fun getById(taskId: String): LocalTask? =
+        _tasks?.get(taskId)?.takeUnless { it.isDeleted }
+
+    override suspend fun getByIdIncludingDeleted(taskId: String): LocalTask? =
+        _tasks?.get(taskId)
 
     override suspend fun upsertAll(tasks: List<LocalTask>) {
         _tasks?.putAll(tasks.associateBy { it.id })
@@ -44,8 +52,56 @@ class FakeTaskDao(initialTasks: List<LocalTask>? = emptyList()) : TaskDao {
         _tasks?.put(task.id, task)
     }
 
-    override suspend fun updateCompleted(taskId: String, completed: Boolean) {
-        _tasks?.get(taskId)?.let { it.isCompleted = completed }
+    override suspend fun updateCompleted(
+        taskId: String,
+        completed: Boolean,
+        updatedAt: Long,
+    ): Int {
+        val task = _tasks?.get(taskId)?.takeUnless { it.isDeleted } ?: return 0
+        task.isCompleted = completed
+        task.updatedAt = updatedAt
+        task.isPendingUpload = true
+        return 1
+    }
+
+    override suspend fun markDeleted(taskId: String, updatedAt: Long): Int {
+        val task = _tasks?.get(taskId)?.takeUnless { it.isDeleted } ?: return 0
+        task.isDeleted = true
+        task.updatedAt = updatedAt
+        task.isPendingUpload = true
+        return 1
+    }
+
+    override suspend fun markAllDeleted(updatedAt: Long): Int {
+        var count = 0
+        _tasks?.values?.forEach { task ->
+            if (!task.isDeleted) {
+                task.isDeleted = true
+                task.updatedAt = updatedAt
+                task.isPendingUpload = true
+                count++
+            }
+        }
+        return count
+    }
+
+    override suspend fun markCompletedDeleted(updatedAt: Long): Int {
+        var count = 0
+        _tasks?.values?.forEach { task ->
+            if (task.isCompleted && !task.isDeleted) {
+                task.isDeleted = true
+                task.updatedAt = updatedAt
+                task.isPendingUpload = true
+                count++
+            }
+        }
+        return count
+    }
+
+    override suspend fun markUploaded(taskId: String, updatedAt: Long) {
+        _tasks?.get(taskId)
+            ?.takeIf { it.updatedAt == updatedAt }
+            ?.isPendingUpload = false
     }
 
     override suspend fun deleteAll() {

@@ -16,6 +16,7 @@
 
 package com.example.android.architecture.blueprints.todoapp.data.source.local
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 
@@ -34,4 +35,10 @@ data class LocalTask(
     var title: String,
     var description: String,
     var isCompleted: Boolean,
+    @ColumnInfo(defaultValue = "0")
+    var updatedAt: Long = 0L,
+    @ColumnInfo(defaultValue = "0")
+    var isDeleted: Boolean = false,
+    @ColumnInfo(defaultValue = "1")
+    var isPendingUpload: Boolean = false,
 )

@@ -28,7 +28,9 @@ data class NetworkTask(
     val title: String,
     val shortDescription: String,
     val priority: Int? = null,
-    val status: TaskStatus = TaskStatus.ACTIVE
+    val status: TaskStatus = TaskStatus.ACTIVE,
+    val updatedAt: Long = 0L,
+    val isDeleted: Boolean = false,
 )
 
 enum class TaskStatus {

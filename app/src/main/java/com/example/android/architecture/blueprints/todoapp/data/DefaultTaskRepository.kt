@@ -16,6 +16,7 @@
 
 package com.example.android.architecture.blueprints.todoapp.data
 
+import com.example.android.architecture.blueprints.todoapp.data.source.local.LocalTask
 import com.example.android.architecture.blueprints.todoapp.data.source.local.TaskDao
 import com.example.android.architecture.blueprints.todoapp.data.source.network.NetworkDataSource
 import com.example.android.architecture.blueprints.todoapp.di.ApplicationScope
@@ -25,6 +26,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.UUID
 import javax.inject.Inject
@@ -48,6 +51,9 @@ class DefaultTaskRepository @Inject constructor(
     @ApplicationScope private val scope: CoroutineScope,
 ) : TaskRepository {
 
+    private val localMutex = Mutex()
+    private val syncMutex = Mutex()
+
     override suspend fun createTask(title: String, description: String): String {
         // ID creation might be a complex operation so it's executed using the supplied
         // coroutine dispatcher
@@ -58,19 +64,30 @@ class DefaultTaskRepository @Inject constructor(
             title = title,
             description = description,
             id = taskId,
+        ).toLocal().copy(
+            updatedAt = System.currentTimeMillis(),
+            isPendingUpload = true,
         )
-        localDataSource.upsert(task.toLocal())
+        localMutex.withLock {
+            localDataSource.upsert(task)
+        }
         saveTasksToNetwork()
         return taskId
     }
 
     override suspend fun updateTask(taskId: String, title: String, description: String) {
-        val task = getTask(taskId)?.copy(
-            title = title,
-            description = description
-        ) ?: throw Exception("Task (id $taskId) not found")
-
-        localDataSource.upsert(task.toLocal())
+        localMutex.withLock {
+            val task = localDataSource.getById(taskId)
+                ?: throw Exception("Task (id $taskId) not found")
+            localDataSource.upsert(
+                task.copy(
+                    title = title,
+                    description = description,
+                    updatedAt = nextUpdatedAt(task.updatedAt),
+                    isPendingUpload = true,
+                )
+            )
+        }
         saveTasksToNetwork()
     }
 
@@ -113,35 +130,58 @@ class DefaultTaskRepository @Inject constructor(
     }
 
     override suspend fun completeTask(taskId: String) {
-        localDataSource.updateCompleted(taskId = taskId, completed = true)
-        saveTasksToNetwork()
+        updateCompleted(taskId, completed = true)
     }
 
     override suspend fun activateTask(taskId: String) {
-        localDataSource.updateCompleted(taskId = taskId, completed = false)
-        saveTasksToNetwork()
+        updateCompleted(taskId, completed = false)
     }
 
     override suspend fun clearCompletedTasks() {
-        localDataSource.deleteCompleted()
-        saveTasksToNetwork()
+        val changed = localMutex.withLock {
+            val completedTasks = localDataSource.getAll().filter(LocalTask::isCompleted)
+            if (completedTasks.isEmpty()) {
+                return@withLock false
+            }
+            localDataSource.markCompletedDeleted(updatedAtAfter(completedTasks)) > 0
+        }
+        if (changed) {
+            saveTasksToNetwork()
+        }
     }
 
     override suspend fun deleteAllTasks() {
-        localDataSource.deleteAll()
-        saveTasksToNetwork()
+        val changed = localMutex.withLock {
+            val tasks = localDataSource.getAll()
+            if (tasks.isEmpty()) {
+                return@withLock false
+            }
+            localDataSource.markAllDeleted(updatedAtAfter(tasks)) > 0
+        }
+        if (changed) {
+            saveTasksToNetwork()
+        }
     }
 
     override suspend fun deleteTask(taskId: String) {
-        localDataSource.deleteById(taskId)
-        saveTasksToNetwork()
+        val changed = localMutex.withLock {
+            val task = localDataSource.getByIdIncludingDeleted(taskId)
+                ?: return@withLock false
+            if (task.isDeleted) {
+                return@withLock false
+            }
+            localDataSource.markDeleted(taskId, nextUpdatedAt(task.updatedAt)) > 0
+        }
+        if (changed) {
+            saveTasksToNetwork()
+        }
     }
 
     /**
      * The following methods load tasks from (refresh), and save tasks to, the network.
      *
-     * Real apps may want to do a proper sync, rather than the "one-way sync everything" approach
-     * below. See https://developer.android.com/topic/architecture/data-layer/offline-first
+     * A production app would likely move this work to WorkManager and use a server-provided
+     * change feed. See https://developer.android.com/topic/architecture/data-layer/offline-first
      * for more efficient and robust synchronisation strategies.
      *
      * Note that the refresh operation is a suspend function (forces callers to wait) and the save
@@ -149,16 +189,31 @@ class DefaultTaskRepository @Inject constructor(
      */
 
     /**
-     * Delete everything in the local data source and replace it with everything from the network
-     * data source.
+     * Pull tasks from the network and merge them into the local data source by id.
      *
-     * `withContext` is used here in case the bulk `toLocal` mapping operation is complex.
+     * The local table is intentionally not recreated. Changes made while the network request is
+     * in flight are preserved, and local-only records are marked for upload. A remote tombstone
+     * only removes a local record when the tombstone is newer.
      */
     override suspend fun refresh() {
-        withContext(dispatcher) {
-            val remoteTasks = networkDataSource.loadTasks()
-            localDataSource.deleteAll()
-            localDataSource.upsertAll(remoteTasks.toLocal())
+        val remoteTasks = withContext(dispatcher) {
+            networkDataSource.loadTasks().toLocal()
+        }
+
+        val hasPendingUploads = localMutex.withLock {
+            val localTasks = localDataSource.getAllIncludingDeleted()
+            val mergeResult = mergeTasks(localTasks, remoteTasks)
+            for (taskId in mergeResult.idsToDelete) {
+                localDataSource.deleteById(taskId)
+            }
+            if (mergeResult.tasksToUpsert.isNotEmpty()) {
+                localDataSource.upsertAll(mergeResult.tasksToUpsert)
+            }
+            localDataSource.getAllIncludingDeleted().any(LocalTask::isPendingUpload)
+        }
+
+        if (hasPendingUploads) {
+            saveTasksToNetwork()
         }
     }
 
@@ -172,16 +227,52 @@ class DefaultTaskRepository @Inject constructor(
      */
     private fun saveTasksToNetwork() {
         scope.launch {
+            syncTasksToNetwork()
+        }
+    }
+
+    private suspend fun syncTasksToNetwork() {
+        syncMutex.withLock {
             try {
-                val localTasks = localDataSource.getAll()
+                val localTasks = localMutex.withLock {
+                    localDataSource.getAllIncludingDeleted()
+                }
                 val networkTasks = withContext(dispatcher) {
                     localTasks.toNetwork()
                 }
                 networkDataSource.saveTasks(networkTasks)
+                localMutex.withLock {
+                    for (task in localTasks) {
+                        localDataSource.markUploaded(task.id, task.updatedAt)
+                    }
+                }
             } catch (e: Exception) {
                 // In a real app you'd handle the exception e.g. by exposing a `networkStatus` flow
                 // to an app level UI state holder which could then display a Toast message.
             }
         }
     }
+
+    private suspend fun updateCompleted(taskId: String, completed: Boolean) {
+        val changed = localMutex.withLock {
+            val task = localDataSource.getById(taskId) ?: return@withLock false
+            localDataSource.updateCompleted(
+                taskId = taskId,
+                completed = completed,
+                updatedAt = nextUpdatedAt(task.updatedAt),
+            ) > 0
+        }
+        if (changed) {
+            saveTasksToNetwork()
+        }
+    }
+
+    private fun nextUpdatedAt(previousUpdatedAt: Long): Long =
+        maxOf(System.currentTimeMillis(), previousUpdatedAt + 1)
+
+    private fun updatedAtAfter(tasks: List<LocalTask>): Long =
+        maxOf(
+            System.currentTimeMillis(),
+            (tasks.maxOfOrNull(LocalTask::updatedAt) ?: 0L) + 1,
+        )
 }

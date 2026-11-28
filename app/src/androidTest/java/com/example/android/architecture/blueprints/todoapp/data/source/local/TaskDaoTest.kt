@@ -158,7 +158,7 @@ class TaskDaoTest {
         database.taskDao().upsert(task)
 
         // When the task is updated
-        database.taskDao().updateCompleted(task.id, false)
+        database.taskDao().updateCompleted(task.id, false, updatedAt = 1L)
 
         // THEN - The loaded data contains the expected values
         val loaded = database.taskDao().getById(task.id)
